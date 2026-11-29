@@ -69,9 +69,8 @@ async fn handshake_and_robustness() {
     assert_eq!(timeout(wait, rx.recv()).await.unwrap().unwrap(), [Bytes::from_static(b"while sending")]);
     assert!(timeout(Duration::from_millis(20), rx.recv()).await.is_err()); // PONG waits behind the blocked write
     drop(send);
-    let drain = async {
-        (read_peer_frame(&mut server, &mut pbuf).await, read_peer_frame(&mut server, &mut pbuf).await, read_peer_frame(&mut server, &mut pbuf).await)
-    };
+    let drain =
+        async { (read_peer_frame(&mut server, &mut pbuf).await, read_peer_frame(&mut server, &mut pbuf).await, read_peer_frame(&mut server, &mut pbuf).await) };
     let (msg, (data, trailer, pong)) = timeout(Duration::from_secs(1), async { tokio::join!(rx.recv(), drain) }).await.unwrap();
     assert_eq!(msg.unwrap(), [Bytes::from_static(b"after ping")]);
     assert!(data.body[..] == big);

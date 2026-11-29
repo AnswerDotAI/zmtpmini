@@ -1,5 +1,4 @@
-//! ZMTP 3.1 multipart I/O over Tokio streams: connect-side DEALER and SUB, plus accepted ROUTER, PUB, XPUB and REP peers.
-//! The sockets use NULL security. They do not listen or reconnect. Partial reads and staged writes survive cancellation.
+//! ZMTP 3.1 multipart I/O over Tokio streams: connect-side DEALER and SUB, plus accepted ROUTER, PUB, XPUB and REP peers. The sockets use NULL security. They do not listen or reconnect. Partial reads and staged writes survive cancellation.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 

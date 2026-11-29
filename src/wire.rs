@@ -114,8 +114,7 @@ pub enum Command {
     /// Heartbeat request; answer with PONG carrying `context`.
     Ping {
         /// Time to live, 1/100ths of a second (informational).
-        #[allow(dead_code)]
-        ttl: u16,
+        #[allow(dead_code)] ttl: u16,
         /// Opaque context echoed in the PONG.
         context: Bytes,
     },

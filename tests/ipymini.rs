@@ -1,5 +1,4 @@
-//! The whole client story against a real kernel: handshake metadata, a shell
-//! round trip, and iopub subscription proven by the JEP 65 welcome.
+//! The whole client story against a real kernel: handshake metadata, a shell round trip, and iopub subscription proven by the JEP 65 welcome.
 
 mod common;
 use common::{jmsg, parse_jmsg, within};

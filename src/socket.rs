@@ -14,10 +14,7 @@ pub const DEFAULT_MAX_FRAME: usize = 64 * 1024 * 1024;
 
 /// Low-level ZMTP 3.1 connection over any async byte stream.
 ///
-/// `recv_multipart` and `send_multipart` are cancellation-safe. All progress
-/// (read buffer, partially received message, unflushed writes) lives in the
-/// socket, so a dropped future loses nothing and the next call resumes. If a
-/// call returns `Err`, the connection is unusable. Discard it.
+/// `recv_multipart` and `send_multipart` are cancellation-safe. All progress (read buffer, partially received message, unflushed writes) lives in the socket, so a dropped future loses nothing and the next call resumes. If a call returns `Err`, the connection is unusable. Discard it.
 pub struct ZmtpStream<S> { rx: ClientReader<S>, peer_meta: Vec<(String, Bytes)> }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ZmtpStream<S> {
@@ -203,7 +200,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientReader<S> {
             if self.ping.is_none() {
                 match self.next().await? {
                     Incoming::Message(msg) => return Ok(msg), Incoming::Ping(context) => self.ping = Some(context),
-                    Incoming::Subscribe(_) | Incoming::Cancel(_) => continue,
+                    Incoming::Subscribe(_) | Incoming::Cancel(_) => continue
                 }
             }
             // Keep the PING until we can stage its PONG on the same writer as application messages.
