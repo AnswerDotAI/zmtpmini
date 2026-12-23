@@ -32,11 +32,11 @@ let msg = iopub.recv().await?;
 
 `send` accepts multipart messages and `recv` returns their frames as `Vec<Bytes>`. Partial reads and staged writes survive cancellation. If either returns an error, discard the socket.
 
-Use `let (mut rx, tx) = dealer.split();` to receive and send from separate tasks. Call `rx.recv()` and `tx.send(parts)` as on the unsplit socket. A blocked send doesn't stop ordinary reads. If the sender is cancelled with bytes left to write, the reader finishes the message while waiting for input. The reader also answers ZMTP PINGs between complete messages. There is no background task or outgoing queue.
+Use `let (mut rx, tx) = dealer.split();` to receive and send from separate tasks. Call `rx.recv()` and `tx.send(parts)` as on the unsplit socket. A blocked send doesn't stop ordinary reads. If the sender is cancelled with bytes left to write, the reader finishes the message while waiting for input. The reader also answers ZMTP PINGs, but only while `recv` is running: there is no background task or outgoing queue.
 
 For a receive-only handle to a SUB socket, set its subscriptions and call `sub.into_reader()`. This returns the same `ClientReader` as `dealer.split()`.
 
-`with_max_frame` sets a socket's cap on the body size of each frame it receives, 64 MiB until set. `ZmtpStream::handshake` is the lower-level entry point for non-TCP streams. `peer_meta()` exposes the peer's handshake metadata, such as its announced socket type.
+`with_max_frame` sets a socket's cap on the body size of each frame it receives, 64 MiB until set. `Dealer::from_stream` and `Sub::from_stream` connect over any tokio byte stream. `peer_meta()` exposes the peer's handshake metadata, such as its announced socket type.
 
 ## Development
 
