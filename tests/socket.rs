@@ -4,12 +4,16 @@ use tokio::time::{Duration, timeout};
 use zmtpmini::wire::{Command, GREETING_LEN, RawFrame, check_greeting, decode_frame, encode_frame, encode_greeting, parse_command, ready_command};
 use zmtpmini::{DEFAULT_MAX_FRAME, Dealer, Error, Incoming, Peer, Sub};
 
+fn greet(server: bool, socket_type: &str) -> BytesMut {
+    let mut out = BytesMut::new();
+    out.extend_from_slice(&encode_greeting(server));
+    encode_frame(&ready_command(socket_type, None), false, true, &mut out);
+    out
+}
+
 async fn scripted_peer(socket_type: &str) -> (Dealer<DuplexStream>, DuplexStream) {
     let (client, mut server) = io::duplex(1 << 16);
-    let mut setup = BytesMut::new();
-    setup.extend_from_slice(&encode_greeting(true));
-    encode_frame(&ready_command(socket_type, None), false, true, &mut setup);
-    server.write_all(&setup).await.unwrap();
+    server.write_all(&greet(true, socket_type)).await.unwrap();
     (Dealer::from_stream(client, Some(b"tid")).await.unwrap(), server)
 }
 
@@ -90,12 +94,27 @@ async fn handshake_and_robustness() {
 #[tokio::test]
 async fn handshake_rejects_wrong_peer() {
     let (client, mut server) = io::duplex(1 << 16);
-    let mut setup = BytesMut::new();
-    setup.extend_from_slice(&encode_greeting(true));
-    encode_frame(&ready_command("PUB", None), false, true, &mut setup);
-    server.write_all(&setup).await.unwrap();
+    server.write_all(&greet(true, "PUB")).await.unwrap();
     let e = Dealer::from_stream(client, None).await.err().expect("handshake should have failed");
     assert!(e.to_string().contains("PUB"));
+}
+
+#[tokio::test]
+async fn accepted_peer_answers_ping() {
+    let (mut client, server) = io::duplex(1 << 16);
+    let mut script = greet(false, "DEALER");
+    encode_frame(b"p1", true, false, &mut script);
+    encode_frame(b"\x04PING\x00\x64ctx", false, true, &mut script);
+    encode_frame(b"p2", false, false, &mut script);
+    client.write_all(&script).await.unwrap();
+    let (mut reader, _writer) = Peer::router(server).await.unwrap().split();
+    assert_eq!(reader.recv().await.unwrap(), Incoming::Message(vec![Bytes::from_static(b"p1"), Bytes::from_static(b"p2")]));
+
+    let mut buf = BytesMut::new();
+    client.read_exact(&mut [0u8; GREETING_LEN]).await.unwrap();
+    assert!(matches!(parse_command(&read_peer_frame(&mut client, &mut buf).await.body).unwrap(), Command::Ready(_)));
+    let pong = read_peer_frame(&mut client, &mut buf).await;
+    assert!(pong.command && &pong.body[..] == b"\x04PONGctx");
 }
 
 #[tokio::test]
@@ -105,7 +124,7 @@ async fn accepted_peers_round_trip_and_split() {
     let (mut rx, tx) = dealer.unwrap().split();
     let peer = peer.unwrap();
     assert_eq!(peer.identity(), Some(&b"client-1"[..]));
-    let (mut reader, mut writer) = peer.split();
+    let (mut reader, writer) = peer.split();
 
     let payload = Bytes::from(vec![2; 1 << 17]);
     let mut reply = Box::pin(rx.recv());
@@ -123,7 +142,7 @@ async fn accepted_peers_round_trip_and_split() {
     let (client, server) = io::duplex(1 << 16);
     let (sub, peer) = tokio::join!(Sub::from_stream(client), Peer::xpublisher(server));
     let mut sub = sub.unwrap().with_max_frame(16);
-    let (mut reader, mut writer) = peer.unwrap().with_max_frame(16).split();
+    let (mut reader, writer) = peer.unwrap().with_max_frame(16).split();
     sub.subscribe(b"topic").await.unwrap();
     assert_eq!(reader.recv().await.unwrap(), Incoming::Subscribe(Bytes::from_static(b"topic")));
     writer.send([b"topic".as_ref(), b"payload".as_ref()]).await.unwrap();

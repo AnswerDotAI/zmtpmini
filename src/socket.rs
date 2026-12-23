@@ -12,33 +12,7 @@ use crate::wire::*;
 /// Default cap on a single frame's body size (64 MiB).
 pub const DEFAULT_MAX_FRAME: usize = 64 * 1024 * 1024;
 
-/// Low-level ZMTP 3.1 connection over any async byte stream.
-///
-/// `recv_multipart` and `send_multipart` are cancellation-safe. All progress (read buffer, partially received message, unflushed writes) lives in the socket, so a dropped future loses nothing and the next call resumes. If a call returns `Err`, the connection is unusable. Discard it.
-pub struct ZmtpStream<S> { rx: ClientReader<S>, peer_meta: Vec<(String, Bytes)> }
-
-impl<S: AsyncRead + AsyncWrite + Unpin> ZmtpStream<S> {
-    /// Perform the ZMTP 3.1 NULL handshake as `socket_type`, with optional Identity metadata.
-    pub async fn handshake(s: S, socket_type: &str, identity: Option<&[u8]>, max_frame: usize) -> Result<Self> {
-        let Peer { reader, writer, peer_meta } = Peer::handshake(s, false, socket_type, identity, max_frame).await?;
-        let writer = DealerWriter(Arc::new(Outbound { writer: Mutex::new(writer), started: Notify::new() }));
-        let rx = ClientReader { reader, writer, ping: None };
-        Ok(Self { rx, peer_meta })
-    }
-
-    /// Metadata properties from the peer's READY command.
-    pub fn peer_meta(&self) -> &[(String, Bytes)] { &self.peer_meta }
-
-    /// Send one multipart message.
-    pub async fn send_multipart(&mut self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.rx.writer.send(parts).await }
-
-    /// Receive one multipart message, transparently answering PINGs and skipping other commands.
-    pub async fn recv_multipart(&mut self) -> Result<Vec<Bytes>> { self.rx.recv().await }
-
-    async fn send_command(&mut self, body: Bytes) -> Result<()> { self.rx.writer.reserve().await.command(body).await }
-}
-
-/// A multipart message or socket command from a ZMTP peer.
+/// A multipart message or subscription command from a ZMTP peer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
     /// One complete multipart message.
@@ -47,29 +21,27 @@ pub enum Incoming {
     Subscribe(Bytes),
     /// The peer cancelled a topic-prefix subscription.
     Cancel(Bytes),
-    /// A ZMTP heartbeat request whose context should be returned with [`PeerWriter::pong`].
-    Ping(Bytes),
 }
 
 /// An accepted ZMTP peer after its NULL-security handshake has completed.
-pub struct Peer<S> { reader: PeerReader<ReadHalf<S>>, writer: PeerWriter<WriteHalf<S>>, peer_meta: Vec<(String, Bytes)> }
+pub struct Peer<S> { reader: PeerReader<S>, peer_meta: Vec<(String, Bytes)> }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
-    async fn handshake(mut s: S, server: bool, socket_type: &str, identity: Option<&[u8]>, max_frame: usize) -> Result<Self> {
+    async fn handshake(mut s: S, server: bool, socket_type: &str, identity: Option<&[u8]>) -> Result<Self> {
         s.write_all(&encode_greeting(server)).await?;
         let mut greeting = [0; GREETING_LEN];
         s.read_exact(&mut greeting).await?;
         check_greeting(&greeting)?;
         let (r, w) = io::split(s);
-        let mut reader = PeerReader { s: r, rbuf: BytesMut::new(), parts: vec![], max_frame };
-        let mut writer = PeerWriter { s: w, wbuf: BytesMut::new() };
+        let mut frames = FrameReader { s: r, rbuf: BytesMut::new(), parts: vec![], max_frame: DEFAULT_MAX_FRAME };
+        let mut writer = FrameWriter { s: w, wbuf: BytesMut::new() };
         writer.command(ready_command(socket_type, identity)).await?;
         let peer_meta = loop {
-            let frame = reader.read_frame().await?;
+            let frame = frames.read_frame().await?;
             if !frame.command { return perr("message frame before handshake completed"); }
             match parse_command(&frame.body)? {
                 Command::Ready(meta) => break meta, Command::Error(e) => return perr(format!("peer rejected handshake: {e}")),
-                Command::Ping { context, .. } => writer.pong(&context).await?,
+                Command::Ping { context, .. } => writer.command(pong_command(&context)).await?,
                 Command::Subscribe(_) | Command::Cancel(_) => return perr("subscription command during handshake"), Command::Other => {}
             }
         };
@@ -77,10 +49,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             let theirs = String::from_utf8_lossy(t);
             if !compatible(socket_type, &theirs) { return perr(format!("peer socket type {theirs} is incompatible with {socket_type}")); }
         }
-        Ok(Self { reader, writer, peer_meta })
+        let writer = PeerWriter(Arc::new(Outbound { writer: Mutex::new(writer), started: Notify::new() }));
+        Ok(Self { reader: PeerReader { frames, writer, ping: None }, peer_meta })
     }
 
-    async fn accept(s: S, socket_type: &str) -> Result<Self> { Self::handshake(s, true, socket_type, None, DEFAULT_MAX_FRAME).await }
+    async fn accept(s: S, socket_type: &str) -> Result<Self> { Self::handshake(s, true, socket_type, None).await }
 
     /// Accept a DEALER or REQ peer as a ROUTER endpoint.
     pub async fn router(s: S) -> Result<Self> { Self::accept(s, "ROUTER").await }
@@ -101,16 +74,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
     pub fn identity(&self) -> Option<&[u8]> { self.peer_meta().iter().find(|(k, _)| k.eq_ignore_ascii_case("identity")).map(|(_, value)| &value[..]) }
 
     /// Cap the body size of each frame received after the handshake, `DEFAULT_MAX_FRAME` until set. `split` keeps the cap.
-    pub fn with_max_frame(mut self, max_frame: usize) -> Self { self.reader.max_frame = max_frame; self }
+    pub fn with_max_frame(mut self, max_frame: usize) -> Self { self.reader.frames.max_frame = max_frame; self }
 
     /// Split this peer into independently driven receive and send halves.
-    pub fn split(self) -> (PeerReader<ReadHalf<S>>, PeerWriter<WriteHalf<S>>) { (self.reader, self.writer) }
+    pub fn split(self) -> (PeerReader<S>, PeerWriter<S>) { let writer = PeerWriter(self.reader.writer.0.clone()); (self.reader, writer) }
 }
 
-/// Receive half of an accepted ZMTP peer.
-pub struct PeerReader<R> { s: R, rbuf: BytesMut, parts: Vec<Bytes>, max_frame: usize }
+struct FrameReader<R> { s: R, rbuf: BytesMut, parts: Vec<Bytes>, max_frame: usize }
 
-impl<R: AsyncRead + Unpin> PeerReader<R> {
+impl<R: AsyncRead + Unpin> FrameReader<R> {
     async fn read_frame(&mut self) -> Result<RawFrame> {
         loop {
             if let Some(frame) = decode_frame(&mut self.rbuf, self.max_frame)? { return Ok(frame); }
@@ -120,29 +92,53 @@ impl<R: AsyncRead + Unpin> PeerReader<R> {
             }
         }
     }
+}
 
-    /// Receive the next multipart message or relevant peer command.
+/// Receive half of a ZMTP peer. It answers PINGs through the writer it shares with [`PeerWriter`].
+pub struct PeerReader<S = TcpStream> { frames: FrameReader<ReadHalf<S>>, writer: PeerWriter<S>, ping: Option<Bytes> }
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PeerReader<S> {
+    async fn read_frame(&mut self) -> Result<RawFrame> {
+        let out = &self.writer.0;
+        // A sender can be cancelled while this read is already waiting. Finish its bytes without blocking incoming data.
+        tokio::select! { biased;
+            failed = async { loop {
+                out.writer.lock().await.flush().await?;
+                out.started.notified().await;
+            } } => failed,
+            frame = self.frames.read_frame() => frame,
+        }
+    }
+
+    /// Receive the next multipart message or subscription command, retaining partial frames and pending PONGs across cancellation.
     pub async fn recv(&mut self) -> Result<Incoming> {
         loop {
+            if self.ping.is_some() {
+                // Keep the PING until we can stage its PONG on the same writer as application messages.
+                let mut writer = self.writer.0.writer.lock().await;
+                writer.command(pong_command(&self.ping.take().expect("pending ping"))).await?;
+            }
             let frame = self.read_frame().await?;
             if frame.command {
                 match parse_command(&frame.body)? {
-                    Command::Ping { context, .. } => return Ok(Incoming::Ping(context)), Command::Subscribe(topic) => return Ok(Incoming::Subscribe(topic)),
+                    Command::Ping { context, .. } => self.ping = Some(context), Command::Subscribe(topic) => return Ok(Incoming::Subscribe(topic)),
                     Command::Cancel(topic) => return Ok(Incoming::Cancel(topic)), Command::Error(e) => return perr(format!("peer error: {e}")),
-                    Command::Ready(_) | Command::Other => continue
+                    Command::Ready(_) | Command::Other => {}
                 }
+                continue;
             }
-            let more = frame.more;
-            self.parts.push(frame.body);
-            if !more { return Ok(Incoming::Message(mem::take(&mut self.parts))); }
+            self.frames.parts.push(frame.body);
+            if !frame.more { return Ok(Incoming::Message(mem::take(&mut self.frames.parts))); }
         }
     }
+
+    async fn message(&mut self) -> Result<Vec<Bytes>> { loop { if let Incoming::Message(msg) = self.recv().await? { return Ok(msg); } } }
 }
 
-/// Send half of a ZMTP peer.
-pub struct PeerWriter<W> { s: W, wbuf: BytesMut }
+/// Exclusive writer for one ZMTP connection, reached through [`PeerWriter::reserve`].
+pub struct FrameWriter<W> { s: W, wbuf: BytesMut }
 
-impl<W: AsyncWrite + Unpin> PeerWriter<W> {
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     async fn flush(&mut self) -> Result<()> { self.s.write_all_buf(&mut self.wbuf).await?; Ok(()) }
 
     /// Send one multipart message.
@@ -152,26 +148,23 @@ impl<W: AsyncWrite + Unpin> PeerWriter<W> {
         self.flush().await
     }
 
-    /// Answer a peer PING command with its opaque context.
-    pub async fn pong(&mut self, context: &[u8]) -> Result<()> { self.command(pong_command(context)).await }
-
     async fn command(&mut self, body: Bytes) -> Result<()> { encode_frame(&body, false, true, &mut self.wbuf); self.flush().await }
 }
 
-struct Outbound<S> { writer: Mutex<PeerWriter<WriteHalf<S>>>, started: Notify }
+struct Outbound<S> { writer: Mutex<FrameWriter<WriteHalf<S>>>, started: Notify }
 
-/// Exclusive access to a DEALER writer, acquired by [`DealerWriter::reserve`].
-pub type DealerSend<'a, S = TcpStream> = MutexGuard<'a, PeerWriter<WriteHalf<S>>>;
+/// Exclusive access to a socket's writer, acquired by [`PeerWriter::reserve`].
+pub type PeerSend<'a, S = TcpStream> = MutexGuard<'a, FrameWriter<WriteHalf<S>>>;
 
-/// Independently usable send half of a DEALER socket. Concurrent writes are serialized.
-pub struct DealerWriter<S = TcpStream>(Arc<Outbound<S>>);
+/// Independently usable send half of a ZMTP socket. Concurrent writes are serialized.
+pub struct PeerWriter<S = TcpStream>(Arc<Outbound<S>>);
 
-impl<S: AsyncWrite + Unpin> DealerWriter<S> {
+impl<S: AsyncWrite + Unpin> PeerWriter<S> {
     /// Send one multipart message.
     pub async fn send(&self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.reserve().await.send(parts).await }
 
     /// Wait for exclusive access without staging a message. Cancelling this wait sends nothing.
-    pub async fn reserve(&self) -> DealerSend<'_, S> {
+    pub async fn reserve(&self) -> PeerSend<'_, S> {
         let writer = self.0.writer.lock().await;
         self.0.started.notify_one();
         writer
@@ -179,39 +172,15 @@ impl<S: AsyncWrite + Unpin> DealerWriter<S> {
 }
 
 /// Receive half of a connected DEALER or SUB socket, with transparent PING/PONG.
-pub struct ClientReader<S = TcpStream> { reader: PeerReader<ReadHalf<S>>, writer: DealerWriter<S>, ping: Option<Bytes> }
+pub struct ClientReader<S = TcpStream>(PeerReader<S>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ClientReader<S> {
-    async fn next(&mut self) -> Result<Incoming> {
-        let out = &self.writer.0;
-        // A sender can be cancelled while this read is already waiting. Finish its bytes without blocking incoming data.
-        tokio::select! { biased;
-            failed = async { loop {
-                out.writer.lock().await.flush().await?;
-                out.started.notified().await;
-            } } => failed,
-            msg = self.reader.recv() => msg,
-        }
-    }
-
     /// Receive one multipart message, retaining partial frames and pending PONGs across cancellation.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> {
-        loop {
-            if self.ping.is_none() {
-                match self.next().await? {
-                    Incoming::Message(msg) => return Ok(msg), Incoming::Ping(context) => self.ping = Some(context),
-                    Incoming::Subscribe(_) | Incoming::Cancel(_) => continue
-                }
-            }
-            // Keep the PING until we can stage its PONG on the same writer as application messages.
-            let mut writer = self.writer.0.writer.lock().await;
-            writer.pong(&self.ping.take().expect("pending ping")).await?;
-        }
-    }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.message().await }
 }
 
 /// DEALER socket connected to a ROUTER, REP, or DEALER peer (e.g. a Jupyter kernel channel).
-pub struct Dealer<S = TcpStream>(ZmtpStream<S>);
+pub struct Dealer<S = TcpStream>(Peer<S>);
 
 impl Dealer<TcpStream> {
     /// Connect over TCP (with `TCP_NODELAY`), optionally carrying an Identity.
@@ -224,30 +193,26 @@ impl Dealer<TcpStream> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Dealer<S> {
     /// Handshake as DEALER over an established stream.
-    pub async fn from_stream(s: S, identity: Option<&[u8]>) -> Result<Self> { Ok(Self(ZmtpStream::handshake(s, "DEALER", identity, DEFAULT_MAX_FRAME).await?)) }
+    pub async fn from_stream(s: S, identity: Option<&[u8]>) -> Result<Self> { Peer::handshake(s, false, "DEALER", identity).await.map(Self) }
 
     /// Split the socket. The reader answers PINGs, even when writes come from a different task.
-    pub fn split(self) -> (ClientReader<S>, DealerWriter<S>) {
-        let rx = self.0.rx;
-        let tx = DealerWriter(rx.writer.0.clone());
-        (rx, tx)
-    }
+    pub fn split(self) -> (ClientReader<S>, PeerWriter<S>) { let (rx, tx) = self.0.split(); (ClientReader(rx), tx) }
 
     /// Send one multipart message.
-    pub async fn send(&mut self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.0.send_multipart(parts).await }
+    pub async fn send(&mut self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.0.reader.writer.send(parts).await }
 
     /// Receive one multipart message.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.recv_multipart().await }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.message().await }
 
     /// Metadata properties from the peer's READY command.
     pub fn peer_meta(&self) -> &[(String, Bytes)] { self.0.peer_meta() }
 
     /// Cap the body size of each frame received after the handshake, `DEFAULT_MAX_FRAME` until set.
-    pub fn with_max_frame(mut self, max_frame: usize) -> Self { self.0.rx.reader.max_frame = max_frame; self }
+    pub fn with_max_frame(self, max_frame: usize) -> Self { Self(self.0.with_max_frame(max_frame)) }
 }
 
 /// SUB socket connected to an XPUB or PUB peer.
-pub struct Sub<S = TcpStream>(ZmtpStream<S>);
+pub struct Sub<S = TcpStream>(Peer<S>);
 
 impl Sub<TcpStream> {
     /// Connect over TCP (with `TCP_NODELAY`).
@@ -260,20 +225,20 @@ impl Sub<TcpStream> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Sub<S> {
     /// Handshake as SUB over an established stream.
-    pub async fn from_stream(s: S) -> Result<Self> { Ok(Self(ZmtpStream::handshake(s, "SUB", None, DEFAULT_MAX_FRAME).await?)) }
+    pub async fn from_stream(s: S) -> Result<Self> { Peer::handshake(s, false, "SUB", None).await.map(Self) }
 
     /// Subscribe to messages whose first frame starts with `topic` (empty subscribes to everything).
-    pub async fn subscribe(&mut self, topic: &[u8]) -> Result<()> { self.0.send_command(subscribe_command(topic)).await }
+    pub async fn subscribe(&mut self, topic: &[u8]) -> Result<()> { self.0.reader.writer.reserve().await.command(subscribe_command(topic)).await }
 
     /// Finish setting subscriptions and receive messages directly from this socket.
-    pub fn into_reader(self) -> ClientReader<S> { self.0.rx }
+    pub fn into_reader(self) -> ClientReader<S> { ClientReader(self.0.reader) }
 
     /// Receive one multipart message.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.recv_multipart().await }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.message().await }
 
     /// Metadata properties from the peer's READY command.
     pub fn peer_meta(&self) -> &[(String, Bytes)] { self.0.peer_meta() }
 
     /// Cap the body size of each frame received after the handshake, `DEFAULT_MAX_FRAME` until set.
-    pub fn with_max_frame(mut self, max_frame: usize) -> Self { self.0.rx.reader.max_frame = max_frame; self }
+    pub fn with_max_frame(self, max_frame: usize) -> Self { Self(self.0.with_max_frame(max_frame)) }
 }

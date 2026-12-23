@@ -5,5 +5,5 @@
 mod socket;
 pub mod wire;
 
-pub use socket::{ClientReader, DEFAULT_MAX_FRAME, Dealer, DealerSend, DealerWriter, Incoming, Peer, PeerReader, PeerWriter, Sub, ZmtpStream};
+pub use socket::{ClientReader, DEFAULT_MAX_FRAME, Dealer, FrameWriter, Incoming, Peer, PeerReader, PeerSend, PeerWriter, Sub};
 pub use wire::{Error, Result};

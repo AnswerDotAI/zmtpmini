@@ -11,8 +11,7 @@ use zmtpmini::{Dealer, Sub};
 
 /// A spawned ipymini kernel; killed on drop.
 pub struct Kernel {
-    child: Child,
-    conn_file: std::path::PathBuf,
+    child: Child, conn_file: std::path::PathBuf,
     /// shell channel address
     pub shell: String,
     /// iopub channel address

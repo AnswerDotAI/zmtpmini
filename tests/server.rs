@@ -23,19 +23,19 @@ async fn pyzmq_peer_story() {
         let (stream, _) = router.accept().await.unwrap();
         let peer = Peer::router(stream).await.unwrap();
         assert_eq!(peer.identity(), Some(&b"py-client"[..]));
-        let (mut reader, mut writer) = peer.split();
+        let (mut reader, writer) = peer.split();
         assert_eq!(reader.recv().await.unwrap(), Incoming::Message(vec![b"one".as_ref().into(), b"two".as_ref().into()]));
         writer.send([b"reply".as_ref()]).await.unwrap();
     };
     let publisher_story = async {
         let (stream, _) = publisher.accept().await.unwrap();
-        let (mut reader, mut writer) = Peer::xpublisher(stream).await.unwrap().split();
+        let (mut reader, writer) = Peer::xpublisher(stream).await.unwrap().split();
         assert_eq!(reader.recv().await.unwrap(), Incoming::Subscribe(b"topic".as_ref().into()));
         writer.send([b"topic".as_ref(), b"payload".as_ref()]).await.unwrap();
     };
     let reply_story = async {
         let (stream, _) = reply.accept().await.unwrap();
-        let (mut reader, mut writer) = Peer::reply(stream).await.unwrap().split();
+        let (mut reader, writer) = Peer::reply(stream).await.unwrap().split();
         let Incoming::Message(message) = reader.recv().await.unwrap() else { panic!("expected heartbeat message") };
         writer.send(message).await.unwrap();
     };
