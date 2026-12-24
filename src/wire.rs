@@ -34,7 +34,7 @@ pub(crate) fn perr<T>(msg: impl Into<String>) -> Result<T> { Err(Error::Protocol
 /// Byte length of a ZMTP greeting.
 pub const GREETING_LEN: usize = 64;
 
-/// Encode our greeting: ZMTP 3.1, NULL mechanism, as-client.
+/// Encode our greeting: ZMTP 3.1, NULL mechanism.
 pub fn encode_greeting(as_server: bool) -> [u8; GREETING_LEN] {
     let mut g = [0u8; GREETING_LEN];
     g[0] = 0xFF;
@@ -50,12 +50,9 @@ pub fn encode_greeting(as_server: bool) -> [u8; GREETING_LEN] {
 pub fn check_greeting(g: &[u8; GREETING_LEN]) -> Result<()> {
     if g[0] != 0xFF || g[9] & 1 != 1 { return perr("not a ZMTP peer (bad signature)"); }
     if g[10] != 3 || g[11] < 1 { return perr(format!("peer speaks ZMTP {}.{}; zmtpmini requires 3.1", g[10], g[11])); }
-    let mech = &g[12..32];
-    if &mech[..4] != b"NULL" || mech[4..].iter().any(|&b| b != 0) {
-        return perr(format!(
-            "peer requires security mechanism {:?}; only NULL is supported", String::from_utf8_lossy(&mech[..mech.iter().position(|&b| b == 0).unwrap_or(20)])
-        ));
-    }
+    let mechanism = String::from_utf8_lossy(&g[12..32]);
+    let mechanism = mechanism.trim_end_matches('\0');
+    if mechanism != "NULL" { return perr(format!("peer requires security mechanism {mechanism:?}; only NULL is supported")); }
     Ok(())
 }
 
@@ -114,7 +111,7 @@ pub enum Command {
     /// Heartbeat request; answer with PONG carrying `context`.
     Ping {
         /// Time to live, 1/100ths of a second (informational).
-        #[allow(dead_code)] ttl: u16,
+        ttl: u16,
         /// Opaque context echoed in the PONG.
         context: Bytes,
     },
@@ -126,11 +123,11 @@ pub enum Command {
     Other,
 }
 
+fn take(buf: &mut Bytes, n: usize, what: &str) -> Result<Bytes> { if buf.len() < n { perr(format!("truncated {what}")) } else { Ok(buf.split_to(n)) } }
+
 fn short_str(buf: &mut Bytes, what: &str) -> Result<String> {
-    if buf.is_empty() { return perr(format!("truncated {what}")); }
-    let n = buf.get_u8() as usize;
-    if buf.len() < n { return perr(format!("truncated {what}")); }
-    Ok(String::from_utf8_lossy(&buf.split_to(n)).into_owned())
+    let n = take(buf, 1, what)?.get_u8() as usize;
+    Ok(String::from_utf8_lossy(&take(buf, n, what)?).into_owned())
 }
 
 /// Parse a command frame body.
@@ -142,24 +139,33 @@ pub fn parse_command(body: &Bytes) -> Result<Command> {
             let mut meta = vec![];
             while !b.is_empty() {
                 let k = short_str(&mut b, "metadata name")?;
-                if b.len() < 4 { return perr("truncated metadata value"); }
-                let n = b.get_u32() as usize;
-                if b.len() < n { return perr("truncated metadata value"); }
-                meta.push((k, b.split_to(n)));
+                let n = take(&mut b, 4, "metadata value")?.get_u32() as usize;
+                meta.push((k, take(&mut b, n, "metadata value")?));
             }
             Ok(Command::Ready(meta))
         }
         "ERROR" => Ok(Command::Error(short_str(&mut b, "error reason")?)),
-        "PING" => { if b.len() < 2 { return perr("truncated PING"); } Ok(Command::Ping { ttl: b.get_u16(), context: b }) }
+        "PING" => Ok(Command::Ping { ttl: take(&mut b, 2, "PING")?.get_u16(), context: b }),
         "SUBSCRIBE" => Ok(Command::Subscribe(b)),
         "CANCEL" => Ok(Command::Cancel(b)),
         _ => Ok(Command::Other),
     }
 }
 
-fn put_property(out: &mut BytesMut, name: &str, value: &[u8]) {
+fn put_name(out: &mut BytesMut, name: &str) {
     out.put_u8(name.len() as u8);
     out.put_slice(name.as_bytes());
+}
+
+fn command(name: &str, data: &[u8]) -> Bytes {
+    let mut out = BytesMut::new();
+    put_name(&mut out, name);
+    out.put_slice(data);
+    out.freeze()
+}
+
+fn put_property(out: &mut BytesMut, name: &str, value: &[u8]) {
+    put_name(out, name);
     out.put_u32(value.len() as u32);
     out.put_slice(value);
 }
@@ -167,35 +173,20 @@ fn put_property(out: &mut BytesMut, name: &str, value: &[u8]) {
 /// Encode a READY command body with `Socket-Type` and optional `Identity` metadata.
 pub fn ready_command(socket_type: &str, identity: Option<&[u8]>) -> Bytes {
     let mut out = BytesMut::new();
-    out.put_slice(b"\x05READY");
+    put_name(&mut out, "READY");
     put_property(&mut out, "Socket-Type", socket_type.as_bytes());
     if let Some(id) = identity { put_property(&mut out, "Identity", id) }
     out.freeze()
 }
 
 /// Encode a SUBSCRIBE command body (empty `topic` subscribes to everything).
-pub fn subscribe_command(topic: &[u8]) -> Bytes {
-    let mut out = BytesMut::new();
-    out.put_slice(b"\x09SUBSCRIBE");
-    out.put_slice(topic);
-    out.freeze()
-}
+pub fn subscribe_command(topic: &[u8]) -> Bytes { command("SUBSCRIBE", topic) }
 
 /// Encode a CANCEL command body.
-pub fn cancel_command(topic: &[u8]) -> Bytes {
-    let mut out = BytesMut::new();
-    out.put_slice(b"\x06CANCEL");
-    out.put_slice(topic);
-    out.freeze()
-}
+pub fn cancel_command(topic: &[u8]) -> Bytes { command("CANCEL", topic) }
 
 /// Encode a PONG command body echoing `context`.
-pub fn pong_command(context: &[u8]) -> Bytes {
-    let mut out = BytesMut::new();
-    out.put_slice(b"\x04PONG");
-    out.put_slice(context);
-    out.freeze()
-}
+pub fn pong_command(context: &[u8]) -> Bytes { command("PONG", context) }
 
 /// Is `theirs` a valid peer socket type for `ours`?
 pub fn compatible(ours: &str, theirs: &str) -> bool {

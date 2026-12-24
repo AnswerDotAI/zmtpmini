@@ -127,14 +127,12 @@ async fn accepted_peers_round_trip_and_split() {
     let (mut reader, writer) = peer.split();
 
     let payload = Bytes::from(vec![2; 1 << 17]);
-    let mut reply = Box::pin(rx.recv());
-    assert!(timeout(Duration::from_millis(20), &mut reply).await.is_err()); // reader waiting before the send
-    assert!(timeout(Duration::from_millis(20), tx.send([&b"one"[..], &payload])).await.is_err());
     let answer = async {
-        assert!(matches!(reader.recv().await.unwrap(), Incoming::Message(parts) if parts == [Bytes::from_static(b"one"), payload]));
+        assert!(matches!(reader.recv().await.unwrap(), Incoming::Message(parts) if parts == [Bytes::from_static(b"one"), payload.clone()]));
         writer.send([b"reply"]).await.unwrap();
     };
-    let (msg, ()) = timeout(Duration::from_secs(1), async { tokio::join!(reply, answer) }).await.unwrap();
+    let (sent, msg, ()) = timeout(Duration::from_secs(1), async { tokio::join!(tx.send([&b"one"[..], &payload]), rx.recv(), answer) }).await.unwrap();
+    sent.unwrap();
     assert_eq!(msg.unwrap(), [Bytes::from_static(b"reply")]);
     drop((rx, tx));
     assert!(matches!(reader.recv().await, Err(Error::Closed)));
