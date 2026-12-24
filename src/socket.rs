@@ -5,7 +5,7 @@ use std::{mem, sync::Arc};
 use tokio::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::wire::*;
 
@@ -49,7 +49,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             let theirs = String::from_utf8_lossy(t);
             if !compatible(socket_type, &theirs) { return perr(format!("peer socket type {theirs} is incompatible with {socket_type}")); }
         }
-        let writer = PeerWriter(Arc::new(Outbound { writer: Mutex::new(writer), started: Notify::new() }));
+        let writer = PeerWriter(Arc::new(Mutex::new(writer)));
         Ok(Self { reader: PeerReader { frames, writer, ping: None }, peer_meta })
     }
 
@@ -98,27 +98,15 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 pub struct PeerReader<S = TcpStream> { frames: FrameReader<ReadHalf<S>>, writer: PeerWriter<S>, ping: Option<Bytes> }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PeerReader<S> {
-    async fn read_frame(&mut self) -> Result<RawFrame> {
-        let out = &self.writer.0;
-        // A sender can be cancelled while this read is already waiting. Finish its bytes without blocking incoming data.
-        tokio::select! { biased;
-            failed = async { loop {
-                out.writer.lock().await.flush().await?;
-                out.started.notified().await;
-            } } => failed,
-            frame = self.frames.read_frame() => frame,
-        }
-    }
-
     /// Receive the next multipart message or subscription command, retaining partial frames and pending PONGs across cancellation.
     pub async fn recv(&mut self) -> Result<Incoming> {
         loop {
             if self.ping.is_some() {
                 // Keep the PING until we can stage its PONG on the same writer as application messages.
-                let mut writer = self.writer.0.writer.lock().await;
+                let mut writer = self.writer.reserve().await;
                 writer.command(pong_command(&self.ping.take().expect("pending ping"))).await?;
             }
-            let frame = self.read_frame().await?;
+            let frame = self.frames.read_frame().await?;
             if frame.command {
                 match parse_command(&frame.body)? {
                     Command::Ping { context, .. } => self.ping = Some(context), Command::Subscribe(topic) => return Ok(Incoming::Subscribe(topic)),
@@ -132,7 +120,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerReader<S> {
         }
     }
 
-    async fn message(&mut self) -> Result<Vec<Bytes>> { loop { if let Incoming::Message(msg) = self.recv().await? { return Ok(msg); } } }
+    /// Receive the next multipart message, skipping subscription commands. Cancelling it loses nothing, as with [`Self::recv`].
+    pub async fn recv_message(&mut self) -> Result<Vec<Bytes>> { loop { if let Incoming::Message(msg) = self.recv().await? { return Ok(msg); } } }
 }
 
 /// Exclusive writer for one ZMTP connection, reached through [`PeerWriter::reserve`].
@@ -151,24 +140,18 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     async fn command(&mut self, body: Bytes) -> Result<()> { encode_frame(&body, false, true, &mut self.wbuf); self.flush().await }
 }
 
-struct Outbound<S> { writer: Mutex<FrameWriter<WriteHalf<S>>>, started: Notify }
-
 /// Exclusive access to a socket's writer, acquired by [`PeerWriter::reserve`].
 pub type PeerSend<'a, S = TcpStream> = MutexGuard<'a, FrameWriter<WriteHalf<S>>>;
 
 /// Independently usable send half of a ZMTP socket. Concurrent writes are serialized.
-pub struct PeerWriter<S = TcpStream>(Arc<Outbound<S>>);
+pub struct PeerWriter<S = TcpStream>(Arc<Mutex<FrameWriter<WriteHalf<S>>>>);
 
 impl<S: AsyncWrite + Unpin> PeerWriter<S> {
     /// Send one multipart message.
     pub async fn send(&self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.reserve().await.send(parts).await }
 
     /// Wait for exclusive access without staging a message. Cancelling this wait sends nothing.
-    pub async fn reserve(&self) -> PeerSend<'_, S> {
-        let writer = self.0.writer.lock().await;
-        self.0.started.notify_one();
-        writer
-    }
+    pub async fn reserve(&self) -> PeerSend<'_, S> { self.0.lock().await }
 }
 
 /// Receive half of a connected DEALER or SUB socket, with transparent PING/PONG.
@@ -176,7 +159,7 @@ pub struct ClientReader<S = TcpStream>(PeerReader<S>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ClientReader<S> {
     /// Receive one multipart message, retaining partial frames and pending PONGs across cancellation.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.message().await }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.recv_message().await }
 }
 
 /// DEALER socket connected to a ROUTER, REP, or DEALER peer (e.g. a Jupyter kernel channel).
@@ -202,7 +185,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Dealer<S> {
     pub async fn send(&mut self, parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<()> { self.0.reader.writer.send(parts).await }
 
     /// Receive one multipart message.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.message().await }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.recv_message().await }
 
     /// Metadata properties from the peer's READY command.
     pub fn peer_meta(&self) -> &[(String, Bytes)] { self.0.peer_meta() }
@@ -234,7 +217,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sub<S> {
     pub fn into_reader(self) -> ClientReader<S> { ClientReader(self.0.reader) }
 
     /// Receive one multipart message.
-    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.message().await }
+    pub async fn recv(&mut self) -> Result<Vec<Bytes>> { self.0.reader.recv_message().await }
 
     /// Metadata properties from the peer's READY command.
     pub fn peer_meta(&self) -> &[(String, Bytes)] { self.0.peer_meta() }

@@ -30,9 +30,9 @@ iopub.subscribe(b"").await?;
 let msg = iopub.recv().await?;
 ```
 
-`send` accepts multipart messages and `recv` returns their frames as `Vec<Bytes>`. Partial reads and staged writes survive cancellation. If either returns an error, discard the socket.
+`send` accepts multipart messages and `recv` returns their frames as `Vec<Bytes>`. Partial reads survive cancellation. What a cancelled `send` left unwritten goes out before the next message. If either returns an error, discard the socket.
 
-Use `let (mut rx, tx) = dealer.split();` to receive and send from separate tasks. Call `rx.recv()` and `tx.send(parts)` as on the unsplit socket. A blocked send doesn't stop ordinary reads. If the sender is cancelled with bytes left to write, the reader finishes the message while waiting for input. The reader also answers ZMTP PINGs, but only while `recv` is running: there is no background task or outgoing queue.
+Use `let (mut rx, tx) = dealer.split();` to receive and send from separate tasks. Call `rx.recv()` and `tx.send(parts)` as on the unsplit socket. A blocked send doesn't stop ordinary reads. The reader also answers ZMTP PINGs, but only while `recv` is running: there is no background task or outgoing queue.
 
 For a receive-only handle to a SUB socket, set its subscriptions and call `sub.into_reader()`. This returns the same `ClientReader` as `dealer.split()`.
 
