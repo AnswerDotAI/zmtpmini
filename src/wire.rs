@@ -78,12 +78,12 @@ pub fn decode_frame(buf: &mut BytesMut, max_frame: usize) -> Result<Option<RawFr
     if flags & !(MORE | LONG | COMMAND) != 0 { return perr("reserved frame flag bits set"); }
     let (hdr, len) = if flags & LONG != 0 {
         if buf.len() < 9 { return Ok(None); }
-        (9, u64::from_be_bytes(buf[1..9].try_into().unwrap()) as usize)
-    } else { (2, buf[1] as usize) };
-    if len > max_frame { return perr(format!("frame of {len} bytes exceeds cap of {max_frame}")); }
-    if buf.len() < hdr + len { return Ok(None); }
+        (9, u64::from_be_bytes(buf[1..9].try_into().unwrap()))
+    } else { (2, buf[1] as u64) };
+    if len > max_frame as u64 { return perr(format!("frame of {len} bytes exceeds cap of {max_frame}")); }
+    if len > (buf.len() - hdr) as u64 { return Ok(None); }
     buf.advance(hdr);
-    let body = buf.split_to(len).freeze();
+    let body = buf.split_to(len as usize).freeze();
     Ok(Some(RawFrame { command: flags & COMMAND != 0, more: flags & MORE != 0, body }))
 }
 
