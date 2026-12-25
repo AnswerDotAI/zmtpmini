@@ -30,6 +30,10 @@ fn frame_walk() {
 
     let mut bad = BytesMut::from(&[0x10u8, 0x00][..]);
     assert!(decode_frame(&mut bad, 100).is_err());
+
+    let mut huge = BytesMut::from(&[0x02u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF][..]);
+    assert!(decode_frame(&mut huge, usize::MAX).unwrap().is_none());
+    assert!(decode_frame(&mut huge, 100).is_err());
 }
 
 #[test]
